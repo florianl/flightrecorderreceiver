@@ -12,6 +12,8 @@ A file is processed once its size and modification time are unchanged between tw
 
 The data of each file is emitted as a separate resource with the `file.path` resource attribute set to the absolute path of the file.
 
+Consecutive snapshots of a flight recorder overlap in time. When a new snapshot is written to the same path as the previous one, only data after the last event of the previous snapshot is emitted. Intervals that span both snapshots are split at that point. Snapshots written to different paths are not deduplicated, as the trace does not identify the process it came from. This state is kept in memory and is lost when the collector restarts.
+
 ### Example
 
 ```yaml

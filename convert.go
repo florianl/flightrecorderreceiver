@@ -60,10 +60,15 @@ func metricValue(v trace.Value) (float64, bool) {
 
 // convert converts a Flight Recorder trace from the provided reader into
 // both OpenTelemetry Profiles and Metrics data structures.
-func convert(ctx context.Context, logger *zap.Logger, f io.Reader) (pprofile.Profiles, pmetric.Metrics, error) {
+//
+// Snapshots of the same flight recorder overlap in time. Data at or before
+// after, the wall time of the last event of the previous snapshot of the same
+// source, is dropped so it is not reported twice. A zero after keeps all data.
+// convert returns the wall time of the last event of this snapshot.
+func convert(ctx context.Context, logger *zap.Logger, f io.Reader, after time.Time) (pprofile.Profiles, pmetric.Metrics, time.Time, error) {
 	r, err := trace.NewReader(f)
 	if err != nil {
-		return pprofile.Profiles{}, pmetric.Metrics{}, err
+		return pprofile.Profiles{}, pmetric.Metrics{}, time.Time{}, err
 	}
 	lt := createLookupTable()
 
@@ -73,6 +78,7 @@ func convert(ctx context.Context, logger *zap.Logger, f io.Reader) (pprofile.Pro
 	currentResourceProfile.SetSchemaUrl(semconv.SchemaURL)
 	snapshot := newSnapshotProfiles(lt, currentResourceProfile.ScopeProfiles())
 	intervals := newIntervalTracker(lt, snapshot)
+	intervals.after = after
 
 	metrics := pmetric.NewMetrics()
 	rmSlice := metrics.ResourceMetrics()
@@ -101,7 +107,7 @@ eventLoop:
 			if err == io.EOF {
 				break
 			}
-			return pprofile.Profiles{}, pmetric.Metrics{}, err
+			return pprofile.Profiles{}, pmetric.Metrics{}, time.Time{}, err
 		}
 		if ev.Kind() == trace.EventSync {
 			if s := ev.Sync(); s.ClockSnapshot != nil {
@@ -134,6 +140,11 @@ eventLoop:
 					zap.String("name", m.Name), zap.Uint8("kind", uint8(m.Value.Kind())))
 				continue eventLoop
 			}
+			ts := eventWallTime(ev.Time(), clockSnap)
+			if !ts.After(after) {
+				// Already reported with the previous snapshot.
+				continue eventLoop
+			}
 			metricName, metricUnit := extractMetricNameUnit(m.Name)
 
 			// Get or create metric
@@ -148,7 +159,7 @@ eventLoop:
 
 			// Add data point
 			dp := metric.Gauge().DataPoints().AppendEmpty()
-			dp.SetTimestamp(pcommon.NewTimestampFromTime(eventWallTime(ev.Time(), clockSnap)))
+			dp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
 			dp.SetDoubleValue(value)
 
 			continue eventLoop
@@ -176,13 +187,22 @@ eventLoop:
 	}
 
 	intervals.finish(last)
-	snapshot.finish(first, last)
+	// Profiles only cover the part of the snapshot that was not reported before.
+	snapshot.finish(latest(first, after), last)
 
 	if err := populateDictionary(lt, profiles.Dictionary()); err != nil {
-		return pprofile.Profiles{}, pmetric.Metrics{}, err
+		return pprofile.Profiles{}, pmetric.Metrics{}, time.Time{}, err
 	}
 
-	return profiles, metrics, nil
+	return profiles, metrics, last, nil
+}
+
+// latest returns the later of a and b.
+func latest(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // eventWallTime calculates the absolute time.Time for a given event based

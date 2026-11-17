@@ -112,6 +112,31 @@ func TestScrapeSetsSourceFile(t *testing.T) {
 	require.ElementsMatch(t, want, gotMetrics)
 }
 
+func TestScrapeDropsOverlapOfRewrittenFile(t *testing.T) {
+	b1, b2 := flightRecorderSnapshots(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "flightrecord.out")
+	r, profilesSink, _ := newTestReceiver(t, dir)
+
+	require.NoError(t, os.WriteFile(path, b1, 0o600))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Len(t, profilesSink.AllProfiles(), 1)
+	watermark := r.files[path].watermark
+	require.False(t, watermark.IsZero())
+
+	// The producer writes the next snapshot to the same path.
+	require.NoError(t, os.WriteFile(path, b2, 0o600))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Len(t, profilesSink.AllProfiles(), 2)
+
+	earliest, ok := minTimestamp(profilesSink.AllProfiles()[1])
+	require.True(t, ok)
+	require.False(t, earliest.Before(watermark), "sample at %v is before the previous snapshot ended at %v", earliest, watermark)
+	require.True(t, r.files[path].watermark.After(watermark))
+}
+
 func TestScrapeWaitsForCompleteFiles(t *testing.T) {
 	dir := t.TempDir()
 	full := writeFlightrecord(t, t.TempDir())

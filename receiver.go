@@ -52,6 +52,10 @@ type fileState struct {
 type trackedFile struct {
 	state     fileState
 	processed bool
+	// watermark is the wall time of the last event converted from this file.
+	// It survives changes of the file, so a new snapshot written to the same
+	// path does not report the overlap with the previous one again.
+	watermark time.Time
 }
 
 // newFlightRecorderReceiver creates a new flight recorder receiver instance.
@@ -198,7 +202,7 @@ func (r *flightRecorderReceiver) processFile(ctx context.Context, path string, p
 	tf, ok := r.files[path]
 	if !ok || tf.state != state {
 		// New or changed file: wait until it is stable.
-		r.files[path] = trackedFile{state: state}
+		r.files[path] = trackedFile{state: state, watermark: tf.watermark}
 		return nil
 	}
 	if tf.processed {
@@ -206,12 +210,13 @@ func (r *flightRecorderReceiver) processFile(ctx context.Context, path string, p
 	}
 	// Mark as processed before converting, so a stable file that fails to
 	// convert is not retried on every scrape, only once it changes.
-	r.files[path] = trackedFile{state: state, processed: true}
+	r.files[path] = trackedFile{state: state, processed: true, watermark: tf.watermark}
 
-	newProfiles, newMetrics, err := convert(ctx, r.logger, f)
+	newProfiles, newMetrics, last, err := convert(ctx, r.logger, f, tf.watermark)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	r.files[path] = trackedFile{state: state, processed: true, watermark: latest(tf.watermark, last)}
 	setSourceFile(path, newProfiles, newMetrics)
 
 	if err := newProfiles.MergeTo(profiles); err != nil {
