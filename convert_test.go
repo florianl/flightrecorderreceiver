@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pprofile/pprofileotlp"
 	v1profiles "go.opentelemetry.io/proto/otlp/profiles/v1development"
 	"go.uber.org/zap"
+	exptrace "golang.org/x/exp/trace"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -75,6 +76,18 @@ func generateFlightrecord(t *testing.T) (io.Reader, func() error) {
 	}
 
 	return f, cleanup
+}
+
+func TestMetricValue(t *testing.T) {
+	if v, ok := metricValue(exptrace.Uint64Value(42)); !ok || v != 42 {
+		t.Errorf("metricValue(Uint64Value(42)) = %v, %v, want 42, true", v, ok)
+	}
+	if _, ok := metricValue(exptrace.StringValue("42")); ok {
+		t.Error("metricValue(StringValue) reported a supported kind")
+	}
+	if _, ok := metricValue(exptrace.Value{}); ok {
+		t.Error("metricValue(Value{}) reported a supported kind")
+	}
 }
 
 func TestConvert(t *testing.T) {
