@@ -3,7 +3,6 @@ package flightrecorderreceiver
 import (
 	"context"
 	"io"
-	"strconv"
 	"strings"
 	"time"
 
@@ -73,6 +72,7 @@ func convert(ctx context.Context, logger *zap.Logger, f io.Reader) (pprofile.Pro
 	currentResourceProfile := rpSlice.AppendEmpty()
 	currentResourceProfile.SetSchemaUrl(semconv.SchemaURL)
 	snapshot := newSnapshotProfiles(lt, currentResourceProfile.ScopeProfiles())
+	intervals := newIntervalTracker(lt, snapshot)
 
 	metrics := pmetric.NewMetrics()
 	rmSlice := metrics.ResourceMetrics()
@@ -155,25 +155,23 @@ eventLoop:
 			// Skip these events for the moment.
 			// TODO: Figure out if and how these can be represented in OTel Profiles
 			continue eventLoop
-		case trace.EventRangeBegin, trace.EventStateTransition:
+		case trace.EventRangeBegin, trace.EventRangeEnd, trace.EventStateTransition:
 			if clockSnap == nil {
 				logger.Error("received event before clock synchronization", zap.Stringer("kind", ev.Kind()))
 				continue eventLoop
 			}
+			ts := eventWallTime(ev.Time(), clockSnap)
+			switch ev.Kind() {
+			case trace.EventRangeBegin:
+				intervals.rangeBegin(ev, ts)
+			case trace.EventRangeEnd:
+				intervals.rangeEnd(ev, ts)
+			default:
+				intervals.transition(ev, ts)
+			}
 		default:
 			logger.Debug("skipping event", zap.Stringer("kind", ev.Kind()))
-			continue eventLoop
 		}
-
-		// EventRangeBegin and EventStateTransition with a stack become a sample.
-		stack, ok := stackIndex(lt, ev.Stack())
-		if !ok {
-			continue
-		}
-		// GoID is not part of OTel SemConv - so hardcode it here.
-		goIDAttr := lt.AddKeyValueUnit("GoID", strconv.Itoa(int(ev.Goroutine())), "")
-		// Report the flightrecord as wallclock profile.
-		snapshot.builder("wall", "nanoseconds").add(stack, []int32{goIDAttr}, eventWallTime(ev.Time(), clockSnap))
 	}
 
 	snapshot.finish(first, last)

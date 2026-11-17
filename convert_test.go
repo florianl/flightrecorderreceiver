@@ -1,8 +1,10 @@
 package flightrecorderreceiver
 
 import (
+	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime/trace"
 	"sync"
 	"testing"
@@ -40,6 +42,9 @@ func fibonacci(t *testing.T, n uint32) uint32 {
 	return fibonacci(t, n-1) + fibonacci(t, n-2)
 }
 
+// blockedFor is how long generateFlightrecord blocks a goroutine on a channel receive.
+const blockedFor = 5 * time.Millisecond
+
 func generateFlightrecord(t *testing.T) (io.Reader, func() error) {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "flightrecord-*.out")
@@ -68,6 +73,19 @@ func generateFlightrecord(t *testing.T) (io.Reader, func() error) {
 		func() {
 			trace.WithRegion(t.Context(), "fibonacci", func() { fibonacci(t, 23) })
 		})
+
+	// Block a goroutine on a channel for a known minimum time.
+	unblock := make(chan struct{})
+	wg.Go(func() { <-unblock })
+	time.Sleep(blockedFor)
+	close(unblock)
+
+	// Enter syscalls.
+	wg.Go(func() {
+		if err := os.WriteFile(filepath.Join(t.TempDir(), "syscall"), make([]byte, 1<<20), 0o600); err != nil {
+			t.Error(err)
+		}
+	})
 	wg.Wait()
 
 	trace.Stop()
@@ -116,6 +134,86 @@ func checkProfileShape(t *testing.T, p pprofile.Profiles) {
 			}
 		}
 	}
+}
+
+// allocSink keeps allocations alive so the GC has to work.
+var allocSink [][]byte
+
+func TestConvertGCAssist(t *testing.T) {
+	var buf bytes.Buffer
+	if err := trace.Start(&buf); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4000 {
+		allocSink = append(allocSink, make([]byte, 1<<14))
+		if i%500 == 0 {
+			allocSink = nil
+		}
+	}
+	allocSink = nil
+	trace.Stop()
+
+	// Count completed mark assists in the raw trace.
+	r, err := exptrace.NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assists := 0
+	for {
+		ev, err := r.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind() == exptrace.EventRangeEnd && ev.Range().Name == rangeGCMarkAssist {
+			assists++
+		}
+	}
+	if assists == 0 {
+		t.Skip("trace contains no GC mark assists")
+	}
+
+	p, _, err := convert(t.Context(), zap.NewNop(), bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, ok := profileByType(p, sampleTypeGCAssist)
+	if !ok {
+		t.Fatalf("trace has %d mark assists but no %s profile", assists, sampleTypeGCAssist)
+	}
+	n := 0
+	for _, s := range prof.Samples().All() {
+		n += s.Values().Len()
+	}
+	if n == 0 || n > assists {
+		t.Errorf("got %d gc_assist observations for %d mark assists", n, assists)
+	}
+	checkProfileShape(t, p)
+}
+
+// profileByType returns the first Profile with the given sample type.
+func profileByType(p pprofile.Profiles, sampleType string) (pprofile.Profile, bool) {
+	strs := p.Dictionary().StringTable()
+	for _, rp := range p.ResourceProfiles().All() {
+		for _, sp := range rp.ScopeProfiles().All() {
+			for _, prof := range sp.Profiles().All() {
+				if strs.At(int(prof.SampleType().TypeStrindex())) == sampleType {
+					return prof, true
+				}
+			}
+		}
+	}
+	return pprofile.Profile{}, false
+}
+
+// attrValue returns the value of the sample attribute with the given key as string.
+func attrValue(dic pprofile.ProfilesDictionary, s pprofile.Sample, key string) (string, bool) {
+	for _, idx := range s.AttributeIndices().All() {
+		attr := dic.AttributeTable().At(int(idx))
+		if dic.StringTable().At(int(attr.KeyStrindex())) == key {
+			return attr.Value().AsString(), true
+		}
+	}
+	return "", false
 }
 
 func TestExtractMetricNameUnit(t *testing.T) {
@@ -207,6 +305,47 @@ func TestConvert(t *testing.T) {
 	})
 	t.Run("OneProfilePerSnapshot", func(t *testing.T) {
 		checkProfileShape(t, p)
+	})
+	t.Run("IntervalProfiles", func(t *testing.T) {
+		for _, typ := range []string{sampleTypeOffCPU, sampleTypeSchedLatency, sampleTypeSyscall} {
+			prof, ok := profileByType(p, typ)
+			if !ok {
+				t.Errorf("no %s profile", typ)
+				continue
+			}
+			unit := p.Dictionary().StringTable().At(int(prof.SampleType().UnitStrindex()))
+			if unit != unitNanoseconds {
+				t.Errorf("%s: unit %q, want %q", typ, unit, unitNanoseconds)
+			}
+			for _, s := range prof.Samples().All() {
+				if s.Values().Len() != s.TimestampsUnixNano().Len() {
+					t.Errorf("%s: %d values but %d timestamps", typ, s.Values().Len(), s.TimestampsUnixNano().Len())
+				}
+				for _, v := range s.Values().All() {
+					if v < 0 {
+						t.Errorf("%s: negative duration %d", typ, v)
+					}
+				}
+				if _, ok := attrValue(p.Dictionary(), s, attrGoID); !ok {
+					t.Errorf("%s: sample without %s attribute", typ, attrGoID)
+				}
+			}
+		}
+
+		// The goroutine blocked in generateFlightrecord must show up with its full block time.
+		offCPU, _ := profileByType(p, sampleTypeOffCPU)
+		var longest int64
+		for _, s := range offCPU.Samples().All() {
+			if reason, _ := attrValue(p.Dictionary(), s, attrReason); reason != "chan receive" {
+				continue
+			}
+			for _, v := range s.Values().All() {
+				longest = max(longest, v)
+			}
+		}
+		if longest < blockedFor.Nanoseconds() {
+			t.Errorf("longest chan receive block is %v, want at least %v", time.Duration(longest), blockedFor)
+		}
 	})
 	t.Run("UniqueFunctions", func(t *testing.T) {
 		dic := p.Dictionary()
