@@ -60,6 +60,8 @@ type intervalTracker struct {
 	snapshot *snapshotProfiles
 	// windowStart is the wall time of the first event of the snapshot.
 	windowStart time.Time
+	// after is the wall time up to which data was reported with the previous snapshot.
+	after time.Time
 
 	// stacks holds the last known stack of each goroutine.
 	stacks map[trace.GoID]trace.Stack
@@ -176,6 +178,17 @@ func (t *intervalTracker) finish(end time.Time) {
 
 // emit adds the closed interval iv of goroutine g that ended at end as a sample.
 func (t *intervalTracker) emit(g trace.GoID, iv *interval, end time.Time) {
+	// Only report the part of the interval after the previous snapshot of
+	// the same source. That snapshot reported the part before, clamped at
+	// its end.
+	if !end.After(t.after) {
+		return
+	}
+	if iv.start.Before(t.after) {
+		iv.start = t.after
+		iv.truncated = true
+	}
+
 	stack, ok := stackIndex(t.lt, iv.stack)
 	if !ok {
 		return

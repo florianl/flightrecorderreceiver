@@ -153,6 +153,131 @@ func checkProfileShape(t *testing.T, p pprofile.Profiles) {
 // allocSink keeps allocations alive so the GC has to work.
 var allocSink [][]byte
 
+// flightRecorderSnapshots takes two overlapping snapshots from one flight
+// recorder. A goroutine is blocked across the first snapshot.
+func flightRecorderSnapshots(t *testing.T) (first, second []byte) {
+	t.Helper()
+	fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: time.Minute})
+	if err := fr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer fr.Stop()
+
+	var wg sync.WaitGroup
+	unblock := make(chan struct{})
+	wg.Go(func() { <-unblock })
+	fibonacci(t, 20)
+	time.Sleep(blockedFor)
+
+	var b1, b2 bytes.Buffer
+	if _, err := fr.WriteTo(&b1); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(blockedFor)
+	close(unblock)
+	wg.Wait()
+	fibonacci(t, 20)
+	if _, err := fr.WriteTo(&b2); err != nil {
+		t.Fatal(err)
+	}
+	return b1.Bytes(), b2.Bytes()
+}
+
+// totals returns the sum of all values per sample type.
+func totals(p pprofile.Profiles) map[string]int64 {
+	sums := make(map[string]int64)
+	strs := p.Dictionary().StringTable()
+	for _, rp := range p.ResourceProfiles().All() {
+		for _, sp := range rp.ScopeProfiles().All() {
+			for _, prof := range sp.Profiles().All() {
+				typ := strs.At(int(prof.SampleType().TypeStrindex()))
+				for _, s := range prof.Samples().All() {
+					for _, v := range s.Values().All() {
+						sums[typ] += v
+					}
+				}
+			}
+		}
+	}
+	return sums
+}
+
+// minTimestamp returns the earliest sample timestamp in p.
+func minTimestamp(p pprofile.Profiles) (time.Time, bool) {
+	var earliest time.Time
+	found := false
+	for _, rp := range p.ResourceProfiles().All() {
+		for _, sp := range rp.ScopeProfiles().All() {
+			for _, prof := range sp.Profiles().All() {
+				for _, s := range prof.Samples().All() {
+					for _, ts := range s.TimestampsUnixNano().All() {
+						tt := time.Unix(0, int64(ts))
+						if !found || tt.Before(earliest) {
+							earliest, found = tt, true
+						}
+					}
+				}
+			}
+		}
+	}
+	return earliest, found
+}
+
+func TestConvertOverlappingSnapshots(t *testing.T) {
+	b1, b2 := flightRecorderSnapshots(t)
+	logger := zap.NewNop()
+
+	p1, _, last1, err := convert(t.Context(), logger, bytes.NewReader(b1), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full2, _, _, err := convert(t.Context(), logger, bytes.NewReader(b2), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, m2, last2, err := convert(t.Context(), logger, bytes.NewReader(b2), last1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if earliest, ok := minTimestamp(full2); !ok || !earliest.Before(last1) {
+		t.Fatal("second snapshot does not overlap the first one")
+	}
+	if !last2.After(last1) {
+		t.Fatalf("last event of second snapshot %v is not after the first %v", last2, last1)
+	}
+
+	// Nothing at or before the end of the first snapshot is reported again.
+	if earliest, ok := minTimestamp(p2); ok && earliest.Before(last1) {
+		t.Errorf("sample at %v reported again, first snapshot ended at %v", earliest, last1)
+	}
+	for _, rm := range m2.ResourceMetrics().All() {
+		for _, sm := range rm.ScopeMetrics().All() {
+			for _, m := range sm.Metrics().All() {
+				for _, dp := range m.Gauge().DataPoints().All() {
+					if !dp.Timestamp().AsTime().After(last1) {
+						t.Errorf("%s: data point at %v reported again", m.Name(), dp.Timestamp().AsTime())
+					}
+				}
+			}
+		}
+	}
+	checkProfileShape(t, p2)
+
+	// Both snapshots start at the same event, so together they must report
+	// what the second snapshot holds on its own. The second snapshot converts
+	// the seam with a newer clock snapshot, which shifts it by a few
+	// nanoseconds.
+	const tolerance = time.Microsecond
+	t1, t2, tFull := totals(p1), totals(p2), totals(full2)
+	for typ, want := range tFull {
+		got := t1[typ] + t2[typ]
+		if diff := time.Duration(got - want).Abs(); diff > tolerance {
+			t.Errorf("%s: first + rest of second = %v, second alone = %v", typ, time.Duration(got), time.Duration(want))
+		}
+	}
+}
+
 func TestConvertGCAssist(t *testing.T) {
 	var buf bytes.Buffer
 	if err := trace.Start(&buf); err != nil {
@@ -186,7 +311,7 @@ func TestConvertGCAssist(t *testing.T) {
 		t.Skip("trace contains no GC mark assists")
 	}
 
-	p, _, err := convert(t.Context(), zap.NewNop(), bytes.NewReader(buf.Bytes()))
+	p, _, _, err := convert(t.Context(), zap.NewNop(), bytes.NewReader(buf.Bytes()), time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +392,7 @@ func TestConvert(t *testing.T) {
 
 	logger := zap.NewNop()
 
-	p, m, err := convert(t.Context(), logger, f)
+	p, m, _, err := convert(t.Context(), logger, f, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
