@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/open-telemetry/sig-profiling/profcheck"
+	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.opentelemetry.io/collector/pdata/pprofile/pprofileotlp"
 	v1profiles "go.opentelemetry.io/proto/otlp/profiles/v1development"
 	"go.uber.org/zap"
@@ -76,6 +77,45 @@ func generateFlightrecord(t *testing.T) (io.Reader, func() error) {
 	}
 
 	return f, cleanup
+}
+
+// checkProfileShape verifies that a converted snapshot holds a single scope
+// with one Profile per sample type, merged samples, and timestamps inside the
+// profile's time range.
+func checkProfileShape(t *testing.T, p pprofile.Profiles) {
+	t.Helper()
+	dic := p.Dictionary()
+	for _, rp := range p.ResourceProfiles().All() {
+		if n := rp.ScopeProfiles().Len(); n > 1 {
+			t.Fatalf("got %d scope profiles, want at most 1", n)
+		}
+		for _, sp := range rp.ScopeProfiles().All() {
+			types := make(map[string]bool)
+			for _, prof := range sp.Profiles().All() {
+				st := dic.StringTable().At(int(prof.SampleType().TypeStrindex()))
+				if types[st] {
+					t.Errorf("sample type %q appears in more than one profile", st)
+				}
+				types[st] = true
+
+				start := uint64(prof.Time().AsTime().UnixNano())
+				end := start + prof.DurationNano()
+				seen := make(map[sampleKey]bool)
+				for _, s := range prof.Samples().All() {
+					key := newSampleKey(s.StackIndex(), s.AttributeIndices().AsRaw())
+					if seen[key] {
+						t.Errorf("%s: samples with the same identity were not merged", st)
+					}
+					seen[key] = true
+					for _, ts := range s.TimestampsUnixNano().All() {
+						if ts < start || ts >= end {
+							t.Errorf("%s: timestamp %d outside [%d, %d)", st, ts, start, end)
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 func TestExtractMetricNameUnit(t *testing.T) {
@@ -164,6 +204,9 @@ func TestConvert(t *testing.T) {
 		if err != nil {
 			t.Fatalf("conformance check failed: %v", err)
 		}
+	})
+	t.Run("OneProfilePerSnapshot", func(t *testing.T) {
+		checkProfileShape(t, p)
 	})
 	t.Run("UniqueFunctions", func(t *testing.T) {
 		dic := p.Dictionary()
