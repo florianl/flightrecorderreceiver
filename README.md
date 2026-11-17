@@ -32,6 +32,19 @@ service:
       exporters: [otlp/metrics]
 ```
 
+## Profiles
+
+Each snapshot is converted into one profile per sample type. A sample carries one value and one timestamp per observation: the duration in nanoseconds and the time the interval started. Samples are keyed by the stack and the `GoID` attribute of the goroutine.
+
+| Sample type | Time a goroutine spent | Stack |
+|---|---|---|
+| `off_cpu` | waiting, for example on a channel, mutex, network or sleep | where it blocked |
+| `sched_latency` | runnable, waiting to be scheduled | where it stopped running, or its start function for new goroutines |
+| `syscall` | in a system call | where it entered the system call |
+| `gc_assist` | in GC mark assists | where the assist started |
+
+The reason of the state transition, for example `chan receive`, is set as the `go.trace.transition.reason` attribute where the trace records one.
+
 ### Note
 
 This receiver does not replace specialized tools like [gotraceui](https://gotraceui.dev/), as the transformation from the format of [trace.FlightRecorder](https://pkg.go.dev/golang.org/x/exp/trace#FlightRecorder) to [OpenTelemetry Profiles](https://opentelemetry.io/docs/specs/otel/profiles/) is **NOT** lossless.

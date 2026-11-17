@@ -36,8 +36,8 @@ type profileBuilder struct {
 	samples map[sampleKey]pprofile.Sample
 }
 
-// add records an observation at ts for the given stack and attributes.
-func (b *profileBuilder) add(stack int32, attrs []int32, ts time.Time) {
+// add records value observed at ts for the given stack and attributes.
+func (b *profileBuilder) add(stack int32, attrs []int32, ts time.Time, value int64) {
 	key := newSampleKey(stack, attrs)
 	s, ok := b.samples[key]
 	if !ok {
@@ -47,6 +47,7 @@ func (b *profileBuilder) add(stack int32, attrs []int32, ts time.Time) {
 		b.samples[key] = s
 	}
 	s.TimestampsUnixNano().Append(uint64(ts.UnixNano()))
+	s.Values().Append(value)
 }
 
 // snapshotProfiles holds one Profile per sample type for a single snapshot.
