@@ -112,6 +112,7 @@ eventLoop:
 			ts := eventWallTime(ev.Time(), clockSnap)
 			if first.IsZero() {
 				first = ts
+				intervals.windowStart = ts
 			}
 			last = ts
 		}
@@ -155,14 +156,14 @@ eventLoop:
 			// Skip these events for the moment.
 			// TODO: Figure out if and how these can be represented in OTel Profiles
 			continue eventLoop
-		case trace.EventRangeBegin, trace.EventRangeEnd, trace.EventStateTransition:
+		case trace.EventRangeBegin, trace.EventRangeActive, trace.EventRangeEnd, trace.EventStateTransition:
 			if clockSnap == nil {
 				logger.Error("received event before clock synchronization", zap.Stringer("kind", ev.Kind()))
 				continue eventLoop
 			}
 			ts := eventWallTime(ev.Time(), clockSnap)
 			switch ev.Kind() {
-			case trace.EventRangeBegin:
+			case trace.EventRangeBegin, trace.EventRangeActive:
 				intervals.rangeBegin(ev, ts)
 			case trace.EventRangeEnd:
 				intervals.rangeEnd(ev, ts)
@@ -174,6 +175,7 @@ eventLoop:
 		}
 	}
 
+	intervals.finish(last)
 	snapshot.finish(first, last)
 
 	if err := populateDictionary(lt, profiles.Dictionary()); err != nil {
@@ -241,7 +243,11 @@ func populateDictionary(lt lookupTable, dic pprofile.ProfilesDictionary) error {
 	for a, idx := range lt.attributes {
 		dic.AttributeTable().At(int(idx)).SetKeyStrindex(a.keyIdx)
 		dic.AttributeTable().At(int(idx)).SetUnitStrindex(a.unitIdx)
-		dic.AttributeTable().At(int(idx)).Value().SetStr(a.value)
+		if a.isBool {
+			dic.AttributeTable().At(int(idx)).Value().SetBool(a.value == "true")
+		} else {
+			dic.AttributeTable().At(int(idx)).Value().SetStr(a.value)
+		}
 	}
 
 	// stacks
