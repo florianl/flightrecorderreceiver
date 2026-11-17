@@ -2,7 +2,6 @@ package flightrecorderreceiver
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -73,7 +72,7 @@ func convert(ctx context.Context, logger *zap.Logger, f io.Reader) (pprofile.Pro
 	rpSlice := profiles.ResourceProfiles()
 	currentResourceProfile := rpSlice.AppendEmpty()
 	currentResourceProfile.SetSchemaUrl(semconv.SchemaURL)
-	spSlice := currentResourceProfile.ScopeProfiles()
+	snapshot := newSnapshotProfiles(lt, currentResourceProfile.ScopeProfiles())
 
 	metrics := pmetric.NewMetrics()
 	rmSlice := metrics.ResourceMetrics()
@@ -86,16 +85,8 @@ func convert(ctx context.Context, logger *zap.Logger, f io.Reader) (pprofile.Pro
 
 	// most recent clock information from sync events
 	var clockSnap *trace.ClockSnapshot
-
-	// rangeState tracks an in-progress range for a single goroutine.
-	type rangeState struct {
-		startTS     time.Time
-		lastEventTS time.Time
-		profile     pprofile.Profile
-		initialized bool // true once at least one sample has been added
-	}
-	// activeRanges maps goroutine ID to its current range state.
-	activeRanges := make(map[trace.GoID]*rangeState)
+	// wall time of the first and last event of the snapshot
+	var first, last time.Time
 
 eventLoop:
 	for {
@@ -112,12 +103,21 @@ eventLoop:
 			}
 			return pprofile.Profiles{}, pmetric.Metrics{}, err
 		}
-		switch ev.Kind() {
-		case trace.EventSync:
-			s := ev.Sync()
-			if s.ClockSnapshot != nil {
+		if ev.Kind() == trace.EventSync {
+			if s := ev.Sync(); s.ClockSnapshot != nil {
 				clockSnap = s.ClockSnapshot
 			}
+		}
+		if clockSnap != nil {
+			ts := eventWallTime(ev.Time(), clockSnap)
+			if first.IsZero() {
+				first = ts
+			}
+			last = ts
+		}
+
+		switch ev.Kind() {
+		case trace.EventSync:
 			continue eventLoop
 		case trace.EventMetric:
 			// Extract metrics from the event
@@ -155,134 +155,34 @@ eventLoop:
 			// Skip these events for the moment.
 			// TODO: Figure out if and how these can be represented in OTel Profiles
 			continue eventLoop
-		case trace.EventRangeBegin:
+		case trace.EventRangeBegin, trace.EventStateTransition:
 			if clockSnap == nil {
-				logger.Error("received EventRangeBegin before clock synchonization")
+				logger.Error("received event before clock synchronization", zap.Stringer("kind", ev.Kind()))
 				continue eventLoop
 			}
-			// Finalize any previously initialized state for this goroutine before
-			// replacing it; otherwise its profile would remain at time=0, duration=0.
-			if existing, ok := activeRanges[ev.Goroutine()]; ok && existing.initialized {
-				beginTS := eventWallTime(ev.Time(), clockSnap)
-				existing.profile.SetTime(pcommon.NewTimestampFromTime(existing.startTS))
-				existing.profile.SetDurationNano(uint64(beginTS.Sub(existing.startTS).Nanoseconds()) + 1)
-			}
-			activeRanges[ev.Goroutine()] = &rangeState{
-				startTS: eventWallTime(ev.Time(), clockSnap),
-			}
-			// Fall through to add a sample at startTS.
-		case trace.EventRangeEnd:
-			goID := ev.Goroutine()
-			state, ok := activeRanges[goID]
-			if !ok {
-				logger.Error("received EventRangeEnd without matching EventRangeBegin")
-				continue eventLoop
-			}
-			delete(activeRanges, goID)
-			if !state.initialized {
-				// Do not generate data with empty profiles
-				continue eventLoop
-			}
-			endTS := eventWallTime(ev.Time(), clockSnap)
-			state.profile.SetTime(pcommon.NewTimestampFromTime(state.startTS))
-			// Use +1 so the half-open range [startTS, endTS+1) includes any sample
-			// that lands at exactly endTS (state transitions can share a timestamp
-			// with the range-end event).
-			state.profile.SetDurationNano(uint64(endTS.Sub(state.startTS).Nanoseconds()) + 1)
-			continue eventLoop
-		case trace.EventStateTransition:
-			if clockSnap == nil {
-				logger.Error("received EventStateTransition before clock synchonization")
-				continue eventLoop
-			}
-			// Just unwind the stack — fall through to add a sample.
 		default:
-			logger.Debug(fmt.Sprintf("Skipping event kind %s", ev.Kind().String()))
+			logger.Debug("skipping event", zap.Stringer("kind", ev.Kind()))
 			continue eventLoop
 		}
 
-		eventHasFrames := false
-		for range ev.Stack().Frames() {
-			eventHasFrames = true
-			break
-		}
-		if !eventHasFrames {
-			// Ignore events without a stack
+		// EventRangeBegin and EventStateTransition with a stack become a sample.
+		stack, ok := stackIndex(lt, ev.Stack())
+		if !ok {
 			continue
 		}
-
-		// EventRangeBegin and EventStateTransition fall through to here.
-		goID := ev.Goroutine()
-		state, ok := activeRanges[goID]
-		if !ok {
-			state = &rangeState{
-				startTS: eventWallTime(ev.Time(), clockSnap),
-			}
-			activeRanges[ev.Goroutine()] = state
-			logger.Warn(fmt.Sprintf("Received event for GoID %v without prior EventRangeBegin", goID))
-		}
-
-		if !state.initialized {
-			// Lazily create the ScopeProfile and Profile on the first sample.
-			sp := spSlice.AppendEmpty()
-			sp.SetSchemaUrl(semconv.SchemaURL)
-			state.profile = sp.Profiles().AppendEmpty()
-			initializeProfile(lt, state.profile)
-			state.initialized = true
-		}
-
-		wallclockTS := eventWallTime(ev.Time(), clockSnap)
-		state.lastEventTS = wallclockTS
-		newSample := state.profile.Samples().AppendEmpty()
-
 		// GoID is not part of OTel SemConv - so hardcode it here.
-		goIDAttr := lt.AddKeyValueUnit("GoID", strconv.Itoa(int(goID)), "")
-		newSample.AttributeIndices().Append(goIDAttr)
-
-		if err := populateSample(lt, newSample, ev.Stack(), wallclockTS.UnixNano()); err != nil {
-			return pprofile.Profiles{}, pmetric.Metrics{}, err
-		}
+		goIDAttr := lt.AddKeyValueUnit("GoID", strconv.Itoa(int(ev.Goroutine())), "")
+		// Report the flightrecord as wallclock profile.
+		snapshot.builder("wall", "nanoseconds").add(stack, []int32{goIDAttr}, eventWallTime(ev.Time(), clockSnap))
 	}
+
+	snapshot.finish(first, last)
 
 	if err := populateDictionary(lt, profiles.Dictionary()); err != nil {
 		return pprofile.Profiles{}, pmetric.Metrics{}, err
 	}
 
-	// Dump remaining events that were missing proper EventRangeBegin and EventRangeEnd.
-	for _, state := range activeRanges {
-		if !state.initialized {
-			continue
-		}
-		state.profile.SetTime(pcommon.NewTimestampFromTime(state.startTS))
-		// Use +1 so the half-open range [startTS, lastEventTS+1) includes the
-		// last sample, which is at lastEventTS.
-		state.profile.SetDurationNano(uint64(state.lastEventTS.Sub(state.startTS).Nanoseconds()) + 1)
-	}
-
 	return profiles, metrics, nil
-}
-
-// initializeProfile sets default values for Profile.
-func initializeProfile(lt lookupTable, p pprofile.Profile) {
-	// Report the flightrecord as wallclock profile.
-	p.SampleType().SetTypeStrindex(lt.AddString("wall"))
-	p.SampleType().SetUnitStrindex(lt.AddString("nanoseconds"))
-}
-
-// populateSample converts a single trace.Stack into a pprofile.Sample.
-func populateSample(lt lookupTable, s pprofile.Sample, stack trace.Stack, ts int64) error {
-	s.TimestampsUnixNano().Append(uint64(ts))
-
-	var li []int32
-	for frame := range stack.Frames() {
-		loc := lt.AddLocation(frame)
-		li = append(li, loc)
-	}
-
-	si := lt.AddStack(li)
-	s.SetStackIndex(si)
-
-	return nil
 }
 
 // eventWallTime calculates the absolute time.Time for a given event based
