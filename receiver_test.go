@@ -82,6 +82,36 @@ func TestScrapeSkipsProcessedFiles(t *testing.T) {
 	require.Empty(t, r.files)
 }
 
+func TestScrapeSetsSourceFile(t *testing.T) {
+	dir := t.TempDir()
+	first := writeFlightrecord(t, dir)
+	second := filepath.Join(dir, "second.out")
+	require.NoError(t, os.Rename(writeFlightrecord(t, t.TempDir()), second))
+	r, profilesSink, metricsSink := newTestReceiver(t, dir)
+
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Len(t, profilesSink.AllProfiles(), 1)
+	require.Len(t, metricsSink.AllMetrics(), 1)
+
+	want := []string{first, second}
+	var gotProfiles []string
+	for _, rp := range profilesSink.AllProfiles()[0].ResourceProfiles().All() {
+		v, ok := rp.Resource().Attributes().Get("file.path")
+		require.True(t, ok)
+		gotProfiles = append(gotProfiles, v.Str())
+	}
+	require.ElementsMatch(t, want, gotProfiles)
+
+	var gotMetrics []string
+	for _, rm := range metricsSink.AllMetrics()[0].ResourceMetrics().All() {
+		v, ok := rm.Resource().Attributes().Get("file.path")
+		require.True(t, ok)
+		gotMetrics = append(gotMetrics, v.Str())
+	}
+	require.ElementsMatch(t, want, gotMetrics)
+}
+
 func TestScrapeWaitsForCompleteFiles(t *testing.T) {
 	dir := t.TempDir()
 	full := writeFlightrecord(t, t.TempDir())
