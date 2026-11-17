@@ -1,6 +1,7 @@
 package flightrecorderreceiver
 
 import (
+	"strconv"
 	"unsafe"
 
 	"github.com/zeebo/xxh3"
@@ -23,6 +24,8 @@ type kvu struct {
 	// TODO: convert value to something like AnyValue
 	// https://github.com/open-telemetry/opentelemetry-proto/blob/d6dc40fe54b8d441fd7a920af29d96c3ba6ed36a/opentelemetry/proto/profiles/v1development/profiles.proto#L495
 	value string
+	// isBool marks value as the string form of a bool.
+	isBool bool
 }
 
 // stackInfo is a helper struct for the stacks table.
@@ -95,11 +98,24 @@ func (lt *lookupTable) AddString(s string) int32 {
 
 // AddKeyValueUnit returns an index to the given attribute in the lookup table.
 func (lt *lookupTable) AddKeyValueUnit(k, v, u string) int32 {
-	attr := kvu{
+	return lt.addAttribute(kvu{
 		keyIdx:  lt.AddString(k),
 		value:   v,
 		unitIdx: lt.AddString(u),
-	}
+	})
+}
+
+// AddKeyBool returns an index to the given bool attribute in the lookup table.
+func (lt *lookupTable) AddKeyBool(k string, v bool) int32 {
+	return lt.addAttribute(kvu{
+		keyIdx: lt.AddString(k),
+		value:  strconv.FormatBool(v),
+		isBool: true,
+	})
+}
+
+// addAttribute returns an index to attr in the lookup table.
+func (lt *lookupTable) addAttribute(attr kvu) int32 {
 	if idx, exists := lt.attributes[attr]; exists {
 		return idx
 	}

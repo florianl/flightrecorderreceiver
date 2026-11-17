@@ -1,6 +1,8 @@
 package flightrecorderreceiver
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -18,8 +20,9 @@ const (
 
 // Attribute keys. They are not part of OTel SemConv.
 const (
-	attrGoID   = "GoID"
-	attrReason = "go.trace.transition.reason"
+	attrGoID      = "GoID"
+	attrReason    = "go.trace.transition.reason"
+	attrTruncated = "go.trace.interval.truncated"
 )
 
 // rangeGCMarkAssist is the name of the goroutine-scoped range for GC mark assists.
@@ -46,6 +49,8 @@ type interval struct {
 	start      time.Time
 	stack      trace.Stack
 	reason     string
+	// truncated is set if the interval started before or ends after the snapshot.
+	truncated bool
 }
 
 // intervalTracker turns goroutine state transitions and goroutine-scoped
@@ -53,6 +58,8 @@ type interval struct {
 type intervalTracker struct {
 	lt       lookupTable
 	snapshot *snapshotProfiles
+	// windowStart is the wall time of the first event of the snapshot.
+	windowStart time.Time
 
 	// stacks holds the last known stack of each goroutine.
 	stacks map[trace.GoID]trace.Stack
@@ -113,23 +120,32 @@ func (t *intervalTracker) transition(ev trace.Event, ts time.Time) {
 		delete(t.stacks, g)
 		return
 	}
-	if from == trace.GoUndetermined {
-		// The goroutine was in this state before the snapshot started,
-		// so the start of the interval is unknown.
-		return
-	}
 	if typ, ok := intervalSampleType(to); ok {
-		t.states[g] = &interval{sampleType: typ, start: ts, stack: t.stacks[g], reason: st.Reason}
+		iv := &interval{sampleType: typ, start: ts, stack: t.stacks[g], reason: st.Reason}
+		if from == trace.GoUndetermined {
+			// A goroutine's state is undetermined the first time it shows up in
+			// the snapshot. It had no events before, so it was in this state
+			// since before the snapshot started. Clamp to the snapshot start.
+			iv.start = t.windowStart
+			iv.truncated = true
+		}
+		t.states[g] = iv
 	}
 }
 
-// rangeBegin handles a range begin event that happened at ts.
+// rangeBegin handles a range begin or active event that happened at ts.
+// An active range began before the snapshot started and is clamped to its start.
 func (t *intervalTracker) rangeBegin(ev trace.Event, ts time.Time) {
 	r := ev.Range()
 	if r.Name != rangeGCMarkAssist || r.Scope.Kind != trace.ResourceGoroutine {
 		return
 	}
-	t.assists[r.Scope.Goroutine()] = &interval{sampleType: sampleTypeGCAssist, start: ts, stack: ev.Stack()}
+	iv := &interval{sampleType: sampleTypeGCAssist, start: ts, stack: ev.Stack()}
+	if ev.Kind() == trace.EventRangeActive {
+		iv.start = t.windowStart
+		iv.truncated = true
+	}
+	t.assists[r.Scope.Goroutine()] = iv
 }
 
 // rangeEnd handles a range end event that happened at ts.
@@ -145,6 +161,19 @@ func (t *intervalTracker) rangeEnd(ev trace.Event, ts time.Time) {
 	}
 }
 
+// finish closes all intervals that are still open at end, the last event of
+// the snapshot, and marks them as truncated.
+func (t *intervalTracker) finish(end time.Time) {
+	for _, open := range []map[trace.GoID]*interval{t.states, t.assists} {
+		for _, g := range slices.Sorted(maps.Keys(open)) {
+			iv := open[g]
+			iv.truncated = true
+			t.emit(g, iv, end)
+			delete(open, g)
+		}
+	}
+}
+
 // emit adds the closed interval iv of goroutine g that ended at end as a sample.
 func (t *intervalTracker) emit(g trace.GoID, iv *interval, end time.Time) {
 	stack, ok := stackIndex(t.lt, iv.stack)
@@ -154,6 +183,9 @@ func (t *intervalTracker) emit(g trace.GoID, iv *interval, end time.Time) {
 	attrs := []int32{t.lt.AddKeyValueUnit(attrGoID, strconv.FormatInt(int64(g), 10), "")}
 	if iv.reason != "" {
 		attrs = append(attrs, t.lt.AddKeyValueUnit(attrReason, iv.reason, ""))
+	}
+	if iv.truncated {
+		attrs = append(attrs, t.lt.AddKeyBool(attrTruncated, true))
 	}
 	t.snapshot.builder(iv.sampleType, unitNanoseconds).add(stack, attrs, iv.start, end.Sub(iv.start).Nanoseconds())
 }

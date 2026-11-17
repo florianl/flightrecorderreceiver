@@ -45,6 +45,8 @@ Each snapshot is converted into one profile per sample type. A sample carries on
 
 The reason of the state transition, for example `chan receive`, is set as the `go.trace.transition.reason` attribute where the trace records one.
 
+A snapshot starts and ends while goroutines are in the middle of a state. Such intervals are clamped to the start or end of the snapshot and carry the `go.trace.interval.truncated` attribute set to `true`, so their duration is a lower bound. Intervals without any recorded stack are dropped.
+
 ### Note
 
 This receiver does not replace specialized tools like [gotraceui](https://gotraceui.dev/), as the transformation from the format of [trace.FlightRecorder](https://pkg.go.dev/golang.org/x/exp/trace#FlightRecorder) to [OpenTelemetry Profiles](https://opentelemetry.io/docs/specs/otel/profiles/) is **NOT** lossless.

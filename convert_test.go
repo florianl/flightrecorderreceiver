@@ -55,11 +55,17 @@ func generateFlightrecord(t *testing.T) (io.Reader, func() error) {
 		return f.Close()
 	}
 
+	var wg sync.WaitGroup
+
+	// A goroutine that blocks before tracing starts and is unblocked during tracing.
+	early := make(chan struct{})
+	wg.Go(func() { <-early })
+	time.Sleep(time.Millisecond)
+
 	if err := trace.Start(f); err != nil {
 		t.Fatal(err)
 	}
-
-	var wg sync.WaitGroup
+	close(early)
 
 	wg.Go(
 		func() {
@@ -88,7 +94,15 @@ func generateFlightrecord(t *testing.T) (io.Reader, func() error) {
 	})
 	wg.Wait()
 
+	// A goroutine that is still blocked when tracing stops.
+	late := make(chan struct{})
+	var lateWG sync.WaitGroup
+	lateWG.Go(func() { <-late })
+	time.Sleep(time.Millisecond)
+
 	trace.Stop()
+	close(late)
+	lateWG.Wait()
 
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		t.Fatal(err)
@@ -339,12 +353,55 @@ func TestConvert(t *testing.T) {
 			if reason, _ := attrValue(p.Dictionary(), s, attrReason); reason != "chan receive" {
 				continue
 			}
+			if _, truncated := attrValue(p.Dictionary(), s, attrTruncated); truncated {
+				continue
+			}
 			for _, v := range s.Values().All() {
 				longest = max(longest, v)
 			}
 		}
 		if longest < blockedFor.Nanoseconds() {
 			t.Errorf("longest chan receive block is %v, want at least %v", time.Duration(longest), blockedFor)
+		}
+	})
+	t.Run("WindowEdges", func(t *testing.T) {
+		offCPU, ok := profileByType(p, sampleTypeOffCPU)
+		if !ok {
+			t.Fatal("no off_cpu profile")
+		}
+		dic := p.Dictionary()
+		start := offCPU.Time().AsTime()
+		end := start.Add(time.Duration(offCPU.DurationNano()))
+
+		var startClamped, endClamped bool
+		for _, s := range offCPU.Samples().All() {
+			flag, truncated := attrValue(dic, s, attrTruncated)
+			if !truncated {
+				continue
+			}
+			if flag != "true" {
+				t.Errorf("%s = %q, want true", attrTruncated, flag)
+			}
+			reason, _ := attrValue(dic, s, attrReason)
+			for i, ts := range s.TimestampsUnixNano().All() {
+				intervalStart := time.Unix(0, int64(ts))
+				intervalEnd := intervalStart.Add(time.Duration(s.Values().At(i)))
+				// Goroutines blocked before the snapshot started enter it from an
+				// undetermined state, which has no transition reason.
+				if reason == "" && intervalStart.Equal(start) {
+					startClamped = true
+				}
+				// The late goroutine is still blocked when the snapshot ends.
+				if reason == "chan receive" && !intervalEnd.Before(end.Add(-time.Nanosecond)) {
+					endClamped = true
+				}
+			}
+		}
+		if !startClamped {
+			t.Error("no truncated interval for a goroutine blocked before the snapshot started")
+		}
+		if !endClamped {
+			t.Error("no truncated interval for a goroutine still blocked when the snapshot ended")
 		}
 	})
 	t.Run("UniqueFunctions", func(t *testing.T) {
