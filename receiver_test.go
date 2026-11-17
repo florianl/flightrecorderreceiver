@@ -1,0 +1,72 @@
+package flightrecorderreceiver
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/consumer/consumertest"
+	"go.opentelemetry.io/collector/receiver/receivertest"
+	"go.opentelemetry.io/collector/receiver/xreceiver"
+)
+
+// writeFlightrecord writes a generated trace to dir and returns its path.
+func writeFlightrecord(t *testing.T, dir string) string {
+	t.Helper()
+	src, cleanup := generateFlightrecord(t)
+	defer cleanup()
+
+	path := filepath.Join(dir, "flightrecord.out")
+	dst, err := os.Create(path)
+	require.NoError(t, err)
+	defer dst.Close()
+	_, err = io.Copy(dst, src)
+	require.NoError(t, err)
+	return path
+}
+
+// newTestConfig returns a config that scrapes dir with a short interval.
+func newTestConfig(dir string, interval time.Duration) *Config {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Include = filepath.Join(dir, "*")
+	cfg.InitialDelay = time.Millisecond
+	cfg.CollectionInterval = interval
+	return cfg
+}
+
+func TestSharedReceiverScrapesOnce(t *testing.T) {
+	dir := t.TempDir()
+	writeFlightrecord(t, dir)
+	cfg := newTestConfig(dir, time.Hour)
+
+	factory := NewFactory()
+	set := receivertest.NewNopSettings(typ)
+	profilesSink := new(consumertest.ProfilesSink)
+	metricsSink := new(consumertest.MetricsSink)
+
+	pr, err := factory.(xreceiver.Factory).CreateProfiles(t.Context(), set, cfg, profilesSink)
+	require.NoError(t, err)
+	mr, err := factory.CreateMetrics(t.Context(), set, cfg, metricsSink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, pr.Start(t.Context(), host))
+	require.NoError(t, mr.Start(t.Context(), host))
+
+	require.Eventually(t, func() bool {
+		return len(profilesSink.AllProfiles()) > 0 && len(metricsSink.AllMetrics()) > 0
+	}, 5*time.Second, 10*time.Millisecond)
+	// Give a second scrape loop, if any, the chance to emit as well.
+	time.Sleep(100 * time.Millisecond)
+
+	require.Len(t, profilesSink.AllProfiles(), 1)
+	require.Len(t, metricsSink.AllMetrics(), 1)
+
+	require.NoError(t, pr.Shutdown(context.Background()))
+	require.NoError(t, mr.Shutdown(context.Background()))
+}

@@ -25,34 +25,41 @@ type flightRecorderReceiver struct {
 	profilesConsumer xconsumer.Profiles // may be nil
 	metricsConsumer  consumer.Metrics   // may be nil
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// The receiver is shared between the profiles and metrics pipelines, so
+	// Start and Shutdown are called once per pipeline. startOnce ensures the
+	// scrape loop only runs once. ctx is created up front so a Shutdown
+	// before Start still stops a loop started later.
+	startOnce sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 }
 
 // newFlightRecorderReceiver creates a new flight recorder receiver instance.
 func newFlightRecorderReceiver(cfg *Config, settings component.TelemetrySettings) *flightRecorderReceiver {
+	// The context passed to Start must not be used for long-running work.
+	ctx, cancel := context.WithCancel(context.Background())
 	return &flightRecorderReceiver{
 		cfg:    cfg,
 		logger: settings.Logger,
+		ctx:    ctx,
+		cancel: cancel,
 	}
 }
 
-// Start begins the receiver's scraping loop in a background goroutine.
-func (r *flightRecorderReceiver) Start(ctx context.Context, _ component.Host) error {
-	ctx, r.cancel = context.WithCancel(ctx)
-
-	r.wg.Go(func() {
-		r.run(ctx)
+// Start begins the receiver's scraping loop in a background goroutine on the first call.
+func (r *flightRecorderReceiver) Start(_ context.Context, _ component.Host) error {
+	r.startOnce.Do(func() {
+		r.wg.Go(func() {
+			r.run(r.ctx)
+		})
 	})
-
 	return nil
 }
 
-// Shutdown stops the receiver and waits for the scraping goroutine to exit.
+// Shutdown stops the scraping loop and waits for it to exit. It is safe to call more than once.
 func (r *flightRecorderReceiver) Shutdown(ctx context.Context) error {
-	if r.cancel != nil {
-		r.cancel()
-	}
+	r.cancel()
 
 	done := make(chan struct{})
 	go func() {
