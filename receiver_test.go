@@ -53,6 +53,11 @@ func TestScrapeSkipsProcessedFiles(t *testing.T) {
 	path := writeFlightrecord(t, dir)
 	r, profilesSink, metricsSink := newTestReceiver(t, dir)
 
+	// The first scrape only observes the file.
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Empty(t, profilesSink.AllProfiles())
+	require.Empty(t, metricsSink.AllMetrics())
+
 	require.NoError(t, r.scrapeAndEmit(t.Context()))
 	require.Len(t, profilesSink.AllProfiles(), 1)
 	require.Len(t, metricsSink.AllMetrics(), 1)
@@ -62,9 +67,11 @@ func TestScrapeSkipsProcessedFiles(t *testing.T) {
 	require.Len(t, profilesSink.AllProfiles(), 1)
 	require.Len(t, metricsSink.AllMetrics(), 1)
 
-	// A file that was replaced with new content is processed again.
+	// A file that was replaced with new content is processed again once stable.
 	later := time.Now().Add(time.Minute)
 	require.NoError(t, os.Chtimes(path, later, later))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Len(t, profilesSink.AllProfiles(), 1)
 	require.NoError(t, r.scrapeAndEmit(t.Context()))
 	require.Len(t, profilesSink.AllProfiles(), 2)
 	require.Len(t, metricsSink.AllMetrics(), 2)
@@ -72,13 +79,44 @@ func TestScrapeSkipsProcessedFiles(t *testing.T) {
 	// Removed files are forgotten.
 	require.NoError(t, os.Remove(path))
 	require.NoError(t, r.scrapeAndEmit(t.Context()))
-	require.Empty(t, r.processed)
+	require.Empty(t, r.files)
+}
+
+func TestScrapeWaitsForCompleteFiles(t *testing.T) {
+	dir := t.TempDir()
+	full := writeFlightrecord(t, t.TempDir())
+	data, err := os.ReadFile(full)
+	require.NoError(t, err)
+
+	r, profilesSink, _ := newTestReceiver(t, dir)
+
+	// Simulate a writer that is still writing the file.
+	path := filepath.Join(dir, "flightrecord.out")
+	require.NoError(t, os.WriteFile(path, data[:len(data)/2], 0o600))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Empty(t, profilesSink.AllProfiles())
+
+	// Once the file is unchanged across two scrapes it is processed in full.
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Len(t, profilesSink.AllProfiles(), 1)
+}
+
+func TestScrapeDoesNotRetryBrokenFiles(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "broken.out"), []byte("not a trace"), 0o600))
+	r, _, _ := newTestReceiver(t, dir)
+
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Error(t, r.scrapeAndEmit(t.Context()))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
 }
 
 func TestSharedReceiverScrapesOnce(t *testing.T) {
 	dir := t.TempDir()
 	writeFlightrecord(t, dir)
-	cfg := newTestConfig(dir, time.Hour)
+	cfg := newTestConfig(dir, 20*time.Millisecond)
 
 	factory := NewFactory()
 	set := receivertest.NewNopSettings(typ)
@@ -98,7 +136,7 @@ func TestSharedReceiverScrapesOnce(t *testing.T) {
 		return len(profilesSink.AllProfiles()) > 0 && len(metricsSink.AllMetrics()) > 0
 	}, 5*time.Second, 10*time.Millisecond)
 	// Give a second scrape loop, if any, the chance to emit as well.
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 
 	require.Len(t, profilesSink.AllProfiles(), 1)
 	require.Len(t, metricsSink.AllMetrics(), 1)
