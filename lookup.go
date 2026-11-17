@@ -176,7 +176,8 @@ func (lt *lookupTable) AddLocation(frame trace.StackFrame) int32 {
 		address: frame.PC,
 		lines: []line{
 			{
-				functionIdx: lt.AddFunction(frame.Func, "", frame.File, int64(frame.Line)),
+				// The trace does not record where a function starts, so leave startLine unset.
+				functionIdx: lt.AddFunction(frame.Func, "", frame.File, 0),
 				line:        int64(frame.Line),
 			},
 		},
