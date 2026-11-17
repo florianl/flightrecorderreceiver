@@ -20,9 +20,36 @@ import (
 // extractMetricNameUnit extracts the name and unit from a flight recorder metric name.
 // There is no 1:1 mapping between runtime/metrics and OTels semconv. Therefore,
 // keep the naming of runtime/metrics.
+// The unit is converted to UCUM, as expected by OpenTelemetry.
 func extractMetricNameUnit(traceName string) (name, unit string) {
 	name, unit, _ = strings.Cut(traceName, ":")
-	return name, unit
+	return name, ucumUnit(unit)
+}
+
+// runtimeUnits maps runtime/metrics units to UCUM units.
+var runtimeUnits = map[string]string{
+	"bytes":       "By",
+	"seconds":     "s",
+	"cpu-seconds": "s",
+	"percent":     "%",
+	"objects":     "{object}",
+	"threads":     "{thread}",
+	"goroutines":  "{goroutine}",
+	"gc-cycles":   "{gc-cycle}",
+	"gc-cycle":    "{gc-cycle}",
+	"events":      "{event}",
+	"calls":       "{call}",
+}
+
+// ucumUnit converts a runtime/metrics unit to UCUM. Unknown units become annotations.
+func ucumUnit(unit string) string {
+	if unit == "" {
+		return ""
+	}
+	if u, ok := runtimeUnits[unit]; ok {
+		return u
+	}
+	return "{" + unit + "}"
 }
 
 // metricValue returns the numeric value of a metric and whether its kind is supported.

@@ -78,6 +78,25 @@ func generateFlightrecord(t *testing.T) (io.Reader, func() error) {
 	return f, cleanup
 }
 
+func TestExtractMetricNameUnit(t *testing.T) {
+	tests := []struct {
+		in, name, unit string
+	}{
+		{"/gc/heap/goal:bytes", "/gc/heap/goal", "By"},
+		{"/sched/gomaxprocs:threads", "/sched/gomaxprocs", "{thread}"},
+		{"/memory/classes/heap/objects:bytes", "/memory/classes/heap/objects", "By"},
+		{"/gc/pauses:seconds", "/gc/pauses", "s"},
+		{"/some/metric:widgets", "/some/metric", "{widgets}"},
+		{"/no/unit", "/no/unit", ""},
+	}
+	for _, tt := range tests {
+		name, unit := extractMetricNameUnit(tt.in)
+		if name != tt.name || unit != tt.unit {
+			t.Errorf("extractMetricNameUnit(%q) = %q, %q, want %q, %q", tt.in, name, unit, tt.name, tt.unit)
+		}
+	}
+}
+
 func TestMetricValue(t *testing.T) {
 	if v, ok := metricValue(exptrace.Uint64Value(42)); !ok || v != 42 {
 		t.Errorf("metricValue(Uint64Value(42)) = %v, %v, want 42, true", v, ok)
