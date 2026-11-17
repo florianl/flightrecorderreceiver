@@ -25,6 +25,14 @@ func extractMetricNameUnit(traceName string) (name, unit string) {
 	return name, unit
 }
 
+// metricValue returns the numeric value of a metric and whether its kind is supported.
+func metricValue(v trace.Value) (float64, bool) {
+	if v.Kind() != trace.ValueUint64 {
+		return 0, false
+	}
+	return float64(v.Uint64()), true
+}
+
 // convert converts a Flight Recorder trace from the provided reader into
 // both OpenTelemetry Profiles and Metrics data structures.
 func convert(ctx context.Context, logger *zap.Logger, f io.Reader) (pprofile.Profiles, pmetric.Metrics, error) {
@@ -92,6 +100,12 @@ eventLoop:
 			}
 
 			m := ev.Metric()
+			value, ok := metricValue(m.Value)
+			if !ok {
+				logger.Debug("skipping metric with unsupported value kind",
+					zap.String("name", m.Name), zap.Uint8("kind", uint8(m.Value.Kind())))
+				continue eventLoop
+			}
 			metricName, metricUnit := extractMetricNameUnit(m.Name)
 
 			// Get or create metric
@@ -107,8 +121,7 @@ eventLoop:
 			// Add data point
 			dp := metric.Gauge().DataPoints().AppendEmpty()
 			dp.SetTimestamp(pcommon.NewTimestampFromTime(eventWallTime(ev.Time(), clockSnap)))
-			// Flight recorder metrics are uint64 values
-			dp.SetDoubleValue(float64(m.Value.Uint64()))
+			dp.SetDoubleValue(value)
 
 			continue eventLoop
 		case trace.EventLabel, trace.EventExperimental:
