@@ -133,6 +133,22 @@ func TestConvert(t *testing.T) {
 			t.Fatalf("conformance check failed: %v", err)
 		}
 	})
+	t.Run("UniqueFunctions", func(t *testing.T) {
+		dic := p.Dictionary()
+		seen := make(map[string]bool)
+		for _, fn := range dic.FunctionTable().All() {
+			name := dic.StringTable().At(int(fn.NameStrindex()))
+			file := dic.StringTable().At(int(fn.FilenameStrindex()))
+			key := name + "\x00" + file
+			if seen[key] {
+				t.Errorf("function %s (%s) appears more than once", name, file)
+			}
+			seen[key] = true
+			if fn.StartLine() != 0 {
+				t.Errorf("function %s has start line %d, want 0", name, fn.StartLine())
+			}
+		}
+	})
 	t.Run("Visual inspection", func(t *testing.T) {
 		// Log the converted profiles for visual inspection
 		for _, rp := range p.ResourceProfiles().All() {
