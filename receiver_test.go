@@ -39,6 +39,42 @@ func newTestConfig(dir string, interval time.Duration) *Config {
 	return cfg
 }
 
+// newTestReceiver returns a receiver for dir that emits into the returned sinks.
+func newTestReceiver(t *testing.T, dir string) (*flightRecorderReceiver, *consumertest.ProfilesSink, *consumertest.MetricsSink) {
+	t.Helper()
+	r := newFlightRecorderReceiver(newTestConfig(dir, time.Hour), componenttest.NewNopTelemetrySettings())
+	r.profilesConsumer = new(consumertest.ProfilesSink)
+	r.metricsConsumer = new(consumertest.MetricsSink)
+	return r, r.profilesConsumer.(*consumertest.ProfilesSink), r.metricsConsumer.(*consumertest.MetricsSink)
+}
+
+func TestScrapeSkipsProcessedFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := writeFlightrecord(t, dir)
+	r, profilesSink, metricsSink := newTestReceiver(t, dir)
+
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Len(t, profilesSink.AllProfiles(), 1)
+	require.Len(t, metricsSink.AllMetrics(), 1)
+
+	// An unchanged file must not be emitted again.
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Len(t, profilesSink.AllProfiles(), 1)
+	require.Len(t, metricsSink.AllMetrics(), 1)
+
+	// A file that was replaced with new content is processed again.
+	later := time.Now().Add(time.Minute)
+	require.NoError(t, os.Chtimes(path, later, later))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Len(t, profilesSink.AllProfiles(), 2)
+	require.Len(t, metricsSink.AllMetrics(), 2)
+
+	// Removed files are forgotten.
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, r.scrapeAndEmit(t.Context()))
+	require.Empty(t, r.processed)
+}
+
 func TestSharedReceiverScrapesOnce(t *testing.T) {
 	dir := t.TempDir()
 	writeFlightrecord(t, dir)

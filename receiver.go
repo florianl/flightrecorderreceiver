@@ -3,6 +3,7 @@ package flightrecorderreceiver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -33,6 +34,16 @@ type flightRecorderReceiver struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+
+	// processed holds the state of each file at the time it was converted.
+	// It is only accessed from the scrape loop.
+	processed map[string]fileState
+}
+
+// fileState identifies the content of a file without reading it.
+type fileState struct {
+	size    int64
+	modTime time.Time
 }
 
 // newFlightRecorderReceiver creates a new flight recorder receiver instance.
@@ -40,10 +51,11 @@ func newFlightRecorderReceiver(cfg *Config, settings component.TelemetrySettings
 	// The context passed to Start must not be used for long-running work.
 	ctx, cancel := context.WithCancel(context.Background())
 	return &flightRecorderReceiver{
-		cfg:    cfg,
-		logger: settings.Logger,
-		ctx:    ctx,
-		cancel: cancel,
+		cfg:       cfg,
+		logger:    settings.Logger,
+		ctx:       ctx,
+		cancel:    cancel,
+		processed: make(map[string]fileState),
 	}
 }
 
@@ -117,29 +129,19 @@ func (r *flightRecorderReceiver) scrapeAndEmit(ctx context.Context) error {
 	profiles := pprofile.NewProfiles()
 	metrics := pmetric.NewMetrics()
 
+	matched := make(map[string]struct{}, len(matches))
 	for _, match := range matches {
-		f, err := os.Open(match)
-		if err != nil {
-			scrapeErrors = append(scrapeErrors, err)
-			continue
-		}
-
-		newProfiles, newMetrics, convertErr := convert(ctx, r.logger, f)
-		if convertErr != nil {
-			scrapeErrors = append(scrapeErrors, convertErr)
-			f.Close()
-			continue
-		}
-
-		// Merge profiles
-		if err := newProfiles.MergeTo(profiles); err != nil {
+		matched[match] = struct{}{}
+		if err := r.processFile(ctx, match, profiles, metrics); err != nil {
 			scrapeErrors = append(scrapeErrors, err)
 		}
+	}
 
-		// Merge metrics
-		mergeMetrics(newMetrics, metrics)
-
-		f.Close()
+	// Forget files that no longer exist so the map does not grow unbounded.
+	for path := range r.processed {
+		if _, ok := matched[path]; !ok {
+			delete(r.processed, path)
+		}
 	}
 
 	// Emit profiles if consumer is configured
@@ -160,6 +162,40 @@ func (r *flightRecorderReceiver) scrapeAndEmit(ctx context.Context) error {
 		return errors.Join(scrapeErrors...)
 	}
 
+	return nil
+}
+
+// processFile converts the file at path and merges the result into profiles
+// and metrics, unless the file was already processed in its current state.
+func (r *flightRecorderReceiver) processFile(ctx context.Context, path string, profiles pprofile.Profiles, metrics pmetric.Metrics) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	state := fileState{size: info.Size(), modTime: info.ModTime()}
+	if prev, ok := r.processed[path]; ok && prev == state {
+		return nil
+	}
+
+	newProfiles, newMetrics, err := convert(ctx, r.logger, f)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	r.processed[path] = state
+
+	if err := newProfiles.MergeTo(profiles); err != nil {
+		return err
+	}
+	mergeMetrics(newMetrics, metrics)
 	return nil
 }
 
