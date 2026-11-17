@@ -35,9 +35,8 @@ type flightRecorderReceiver struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 
-	// processed holds the state of each file at the time it was converted.
-	// It is only accessed from the scrape loop.
-	processed map[string]fileState
+	// files tracks every matched file. It is only accessed from the scrape loop.
+	files map[string]trackedFile
 }
 
 // fileState identifies the content of a file without reading it.
@@ -46,16 +45,22 @@ type fileState struct {
 	modTime time.Time
 }
 
+// trackedFile is the last observed state of a file and whether that state was processed.
+type trackedFile struct {
+	state     fileState
+	processed bool
+}
+
 // newFlightRecorderReceiver creates a new flight recorder receiver instance.
 func newFlightRecorderReceiver(cfg *Config, settings component.TelemetrySettings) *flightRecorderReceiver {
 	// The context passed to Start must not be used for long-running work.
 	ctx, cancel := context.WithCancel(context.Background())
 	return &flightRecorderReceiver{
-		cfg:       cfg,
-		logger:    settings.Logger,
-		ctx:       ctx,
-		cancel:    cancel,
-		processed: make(map[string]fileState),
+		cfg:    cfg,
+		logger: settings.Logger,
+		ctx:    ctx,
+		cancel: cancel,
+		files:  make(map[string]trackedFile),
 	}
 }
 
@@ -138,9 +143,9 @@ func (r *flightRecorderReceiver) scrapeAndEmit(ctx context.Context) error {
 	}
 
 	// Forget files that no longer exist so the map does not grow unbounded.
-	for path := range r.processed {
+	for path := range r.files {
 		if _, ok := matched[path]; !ok {
-			delete(r.processed, path)
+			delete(r.files, path)
 		}
 	}
 
@@ -166,7 +171,12 @@ func (r *flightRecorderReceiver) scrapeAndEmit(ctx context.Context) error {
 }
 
 // processFile converts the file at path and merges the result into profiles
-// and metrics, unless the file was already processed in its current state.
+// and metrics once the file is stable, unless it was already processed in its
+// current state.
+//
+// A file counts as stable once its size and modification time did not change
+// since the previous scrape. This keeps files that are still being written
+// from being converted only partially.
 func (r *flightRecorderReceiver) processFile(ctx context.Context, path string, profiles pprofile.Profiles, metrics pmetric.Metrics) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -182,15 +192,23 @@ func (r *flightRecorderReceiver) processFile(ctx context.Context, path string, p
 		return nil
 	}
 	state := fileState{size: info.Size(), modTime: info.ModTime()}
-	if prev, ok := r.processed[path]; ok && prev == state {
+	tf, ok := r.files[path]
+	if !ok || tf.state != state {
+		// New or changed file: wait until it is stable.
+		r.files[path] = trackedFile{state: state}
 		return nil
 	}
+	if tf.processed {
+		return nil
+	}
+	// Mark as processed before converting, so a stable file that fails to
+	// convert is not retried on every scrape, only once it changes.
+	r.files[path] = trackedFile{state: state, processed: true}
 
 	newProfiles, newMetrics, err := convert(ctx, r.logger, f)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	r.processed[path] = state
 
 	if err := newProfiles.MergeTo(profiles); err != nil {
 		return err
