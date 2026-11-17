@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pprofile"
 	"go.uber.org/zap"
+
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 )
 
 // flightRecorderReceiver is a custom receiver that parses flight recorder
@@ -209,12 +212,27 @@ func (r *flightRecorderReceiver) processFile(ctx context.Context, path string, p
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	setSourceFile(path, newProfiles, newMetrics)
 
 	if err := newProfiles.MergeTo(profiles); err != nil {
 		return err
 	}
 	mergeMetrics(newMetrics, metrics)
 	return nil
+}
+
+// setSourceFile records the file the data was read from on every resource,
+// so data from different files stays distinguishable after merging.
+func setSourceFile(path string, profiles pprofile.Profiles, metrics pmetric.Metrics) {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	for _, rp := range profiles.ResourceProfiles().All() {
+		rp.Resource().Attributes().PutStr(string(semconv.FilePathKey), path)
+	}
+	for _, rm := range metrics.ResourceMetrics().All() {
+		rm.Resource().Attributes().PutStr(string(semconv.FilePathKey), path)
+	}
 }
 
 // mergeMetrics merges metrics from src into dst.
